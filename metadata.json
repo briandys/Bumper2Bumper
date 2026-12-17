@@ -1,0 +1,6 @@
+{
+  "name": "Apex Drift 94",
+  "description": "A retro pixel-art top-down drift racing game with slip-angle physics, three circuits, AI rivals, and chiptune arcade audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
