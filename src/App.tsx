@@ -1,37 +1,52 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { HudOverlay } from './components/HudOverlay';
-import { PauseModal } from './components/PauseModal';
-import { ResultsModal } from './components/ResultsModal';
-import { TitleOverlay } from './components/TitleOverlay';
-import { retroAudio } from './game/audio';
-import { DriftGameEngine, InputState } from './game/engine';
-import { CarId, Difficulty, EndlessRecords, GameState, HudSnapshot, RunSummary } from './game/types';
+import { GameEngine } from './core/engine';
+import { Difficulty, GameState, HudSnapshot, MatchConfig, RunSummary, ScoringPolicyId } from './core/types';
+import { InputManager } from './input/inputManager';
+import { THEME_REGISTRY } from './registries/themes';
+import { retroAudio } from './render/audio';
+import { CanvasRenderer } from './render/canvasRenderer';
+import { VfxManager } from './render/vfx';
+import { saveStore } from './storage/saveStore';
+import { DebugStats, HudOverlay } from './ui/HudOverlay';
+import { PauseModal } from './ui/PauseModal';
+import { ResultsModal } from './ui/ResultsModal';
+import { TitleOverlay } from './ui/TitleOverlay';
 
-const STORAGE_KEY = 'apex_drift_94_endless_v1';
-
-const DEFAULT_RECORDS: EndlessRecords = {
-  bestLap: 0,
-  bestScore: 0,
-  mostBreaks: 0,
-};
-
-function loadRecords(): EndlessRecords {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_RECORDS;
-    const parsed = JSON.parse(raw) as Partial<EndlessRecords>;
-    return { ...DEFAULT_RECORDS, ...parsed };
-  } catch {
-    return DEFAULT_RECORDS;
-  }
-}
-
-function saveRecords(records: EndlessRecords): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
-  } catch {
-    // Ignore storage quota errors
-  }
+function buildMatchConfig(
+  chassisId: string,
+  skinId: string,
+  themeId: string,
+  mapId: string,
+  difficulty: Difficulty,
+  scoringPolicy: ScoringPolicyId
+): MatchConfig {
+  return {
+    mapId,
+    themeId,
+    rulesetId: 'chain_sprint',
+    enabledPowerUps: ['boost_cell', 'magnet_tow', 'heavy_bumper'],
+    ruleOverrides: { difficulty, maxTeamSize: 16, lapRegroupDistance: 410, scoringPolicy },
+    teams: [
+      {
+        teamId: 'A',
+        members: [
+          { id: 'player', name: 'YOU', controller: 'human', chassisId, skinId, roleId: 'runner' },
+          { id: 'teamA_1', name: 'A-2', controller: 'ai', chassisId: 'ae86', skinId: 'ally_sky', roleId: 'blocker' },
+          { id: 'teamA_2', name: 'A-3', controller: 'ai', chassisId: 'rx7', skinId: 'ally_cyan', roleId: 'runner' },
+          { id: 'teamA_3', name: 'A-4', controller: 'ai', chassisId: 'rally510', skinId: 'baja_amber', roleId: 'retriever' },
+        ],
+      },
+      {
+        teamId: 'B',
+        members: [
+          { id: 'teamB_0', name: 'B-1', controller: 'ai', chassisId: 'rx7', skinId: 'rival_crimson', roleId: 'runner' },
+          { id: 'teamB_1', name: 'B-2', controller: 'ai', chassisId: 'ae86', skinId: 'rival_scarlet', roleId: 'retriever' },
+          { id: 'teamB_2', name: 'B-3', controller: 'ai', chassisId: 'rally510', skinId: 'rival_orange', roleId: 'blocker' },
+          { id: 'teamB_3', name: 'B-4', controller: 'ai', chassisId: 'rx7', skinId: 'rival_hunter', roleId: 'striker' },
+        ],
+      },
+    ],
+  };
 }
 
 const INITIAL_HUD: HudSnapshot = {
@@ -41,39 +56,168 @@ const INITIAL_HUD: HudSnapshot = {
   stage: 'OPEN',
   stageLabel: 'Open Crossing',
   speedKmh: 0,
-  boostEnergy: 60,
+  boostCharge: 0,
   boostActive: false,
   teamAChainSize: 4,
+  teamATotalSize: 4,
   teamBChainSize: 4,
+  teamBTotalSize: 4,
+  captivesHeld: 0,
+  isHumanCaptive: false,
   maxChainTension: 0,
   playerInEnemyLane: false,
   chainsBroken: 0,
   score: 0,
+  activeModifiers: [],
   bannerText: null,
   bannerTone: 'gold',
 };
 
+function hasHudChanged(prev: HudSnapshot, next: HudSnapshot): boolean {
+  if (
+    prev.countdownValue !== next.countdownValue ||
+    Math.floor(prev.elapsedMs / 100) !== Math.floor(next.elapsedMs / 100) ||
+    prev.lap !== next.lap ||
+    prev.stage !== next.stage ||
+    prev.speedKmh !== next.speedKmh ||
+    prev.boostCharge !== next.boostCharge ||
+    prev.boostActive !== next.boostActive ||
+    prev.teamAChainSize !== next.teamAChainSize ||
+    prev.teamATotalSize !== next.teamATotalSize ||
+    prev.teamBChainSize !== next.teamBChainSize ||
+    prev.teamBTotalSize !== next.teamBTotalSize ||
+    prev.captivesHeld !== next.captivesHeld ||
+    prev.isHumanCaptive !== next.isHumanCaptive ||
+    Math.round(prev.maxChainTension * 20) !== Math.round(next.maxChainTension * 20) ||
+    prev.playerInEnemyLane !== next.playerInEnemyLane ||
+    prev.chainsBroken !== next.chainsBroken ||
+    prev.score !== next.score ||
+    prev.bannerText !== next.bannerText ||
+    prev.bannerTone !== next.bannerTone ||
+    prev.activeModifiers.length !== next.activeModifiers.length
+  ) {
+    return true;
+  }
+  for (let i = 0; i < next.activeModifiers.length; i++) {
+    const a = prev.activeModifiers[i];
+    const b = next.activeModifiers[i];
+    if (a.label !== b.label || Math.round(a.remaining * 10) !== Math.round(b.remaining * 10)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export default function App() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<DriftGameEngine | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
 
-  // Combined joystick + keyboard input state
-  const joyRef = useRef({ x: 0, y: 0, boost: false });
-  const keyRef = useRef({ up: false, down: false, left: false, right: false, boost: false });
+  const engineRef = useRef<GameEngine | null>(null);
+  const inputRef = useRef<InputManager | null>(null);
+  const vfxRef = useRef<VfxManager | null>(null);
+  const rendererRef = useRef<CanvasRenderer | null>(null);
 
-  const [selectedCar, setSelectedCar] = useState<CarId>('ae86');
-  const [selectedDifficulty, setSelectedDifficulty] = useState<Difficulty>('NORMAL');
+  const [saveData, setSaveData] = useState(() => saveStore.loadProgress());
   const [gameState, setGameState] = useState<GameState>('TITLE_MENU');
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
-  const [records, setRecords] = useState<EndlessRecords>(() => loadRecords());
+  const [debugStats, setDebugStats] = useState<DebugStats | null>(null);
   const [runSummary, setRunSummary] = useState<RunSummary | null>(null);
-  const [muted, setMuted] = useState(false);
 
-  const selectionRef = useRef({ car: selectedCar, difficulty: selectedDifficulty });
-  selectionRef.current = { car: selectedCar, difficulty: selectedDifficulty };
+  const saveRef = useRef(saveData);
+  saveRef.current = saveData;
+  const lastHudRef = useRef<HudSnapshot>(INITIAL_HUD);
 
-  // Keep canvas resolution synced 100% full-screen to portrait/landscape orientation
+  useEffect(() => {
+    retroAudio.setMuted(saveData.muted);
+  }, [saveData.muted]);
+
+  const startRace = useCallback(
+    (
+      chassisId = saveRef.current.selectedChassisId,
+      skinId = saveRef.current.selectedSkinId,
+      themeId = saveRef.current.selectedThemeId,
+      mapId = saveRef.current.selectedMapId,
+      difficulty = saveRef.current.selectedDifficulty,
+      scoringPolicy = saveRef.current.selectedScoringPolicy
+    ) => {
+      retroAudio.unlock();
+      setRunSummary(null);
+      vfxRef.current?.reset();
+      engineRef.current?.startMatch(
+        buildMatchConfig(chassisId, skinId, themeId, mapId, difficulty, scoringPolicy),
+        false
+      );
+      inputRef.current?.setPointerEnabled(true);
+      setGameState('COUNTDOWN');
+      if (engineRef.current) {
+        const snap = engineRef.current.getHudSnapshot();
+        lastHudRef.current = snap;
+        setHud(snap);
+      }
+    },
+    []
+  );
+
+  const togglePause = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const st = engine.getGameState();
+    if (st === 'PLAYING') {
+      engine.setGameState('PAUSED');
+      inputRef.current?.setPointerEnabled(false);
+      setGameState('PAUSED');
+    } else if (st === 'PAUSED') {
+      engine.setGameState('PLAYING');
+      inputRef.current?.setPointerEnabled(true);
+      setGameState('PLAYING');
+    }
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    retroAudio.unlock();
+    const nextMuted = retroAudio.toggleMute();
+    setSaveData((prev) => {
+      const updated = { ...prev, muted: nextMuted };
+      saveStore.saveProgress(updated);
+      return updated;
+    });
+  }, []);
+
+  const toggleDebug = useCallback(() => {
+    setSaveData((prev) => {
+      const nextDebug = !prev.showDebug;
+      const updated = { ...prev, showDebug: nextDebug };
+      saveStore.saveProgress(updated);
+      if (nextDebug && engineRef.current && vfxRef.current) {
+        setDebugStats({
+          fps: 60,
+          cars: engineRef.current.getVehicles().length,
+          links: engineRef.current.getChainLinks().length,
+          particles: vfxRef.current.particles.length,
+          trails: vfxRef.current.activeSkidCount,
+        });
+      }
+      return updated;
+    });
+  }, []);
+
+  const handleBoostChange = useCallback((active: boolean) => {
+    inputRef.current?.setTouchBoost(active);
+  }, []);
+
+  // Optional F shortcut for toggling debug overlay
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code === 'KeyF' && !e.repeat) {
+        toggleDebug();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [toggleDebug]);
+
+  // Resize observer for full-screen orientation-aware canvas (DPR strictly capped at 1.0)
   useEffect(() => {
     const syncSize = () => {
       const container = containerRef.current;
@@ -98,10 +242,46 @@ export default function App() {
     };
   }, []);
 
-  // Game loop
+  // Initialize modular Engine, EventBus listeners, InputManager, VFX, and CanvasRenderer
   useEffect(() => {
-    const engine = new DriftGameEngine();
+    const initialConfig = buildMatchConfig(
+      saveRef.current.selectedChassisId,
+      saveRef.current.selectedSkinId,
+      saveRef.current.selectedThemeId,
+      saveRef.current.selectedMapId,
+      saveRef.current.selectedDifficulty,
+      saveRef.current.selectedScoringPolicy
+    );
+
+    const engine = new GameEngine(initialConfig);
+    const inputManager = new InputManager();
+    const vfx = new VfxManager();
+    const renderer = new CanvasRenderer();
+
     engineRef.current = engine;
+    inputRef.current = inputManager;
+    vfxRef.current = vfx;
+    rendererRef.current = renderer;
+
+    retroAudio.attachEventListeners();
+    vfx.attachEventListeners();
+
+    inputManager.setCallbacks({
+      onUserGesture: () => retroAudio.unlock(),
+      onPauseToggle: togglePause,
+      onMuteToggle: toggleMute,
+      onQuickRestart: () => {
+        const st = engine.getGameState();
+        if (st === 'PLAYING' || st === 'PAUSED' || st === 'GAME_OVER') {
+          startRace();
+        }
+      },
+    });
+
+    if (canvasRef.current) {
+      inputManager.attach(canvasRef.current);
+      ctxRef.current = canvasRef.current.getContext('2d', { alpha: false });
+    }
 
     if (containerRef.current && canvasRef.current) {
       const { width, height } = engine.setViewportSize(
@@ -115,38 +295,64 @@ export default function App() {
     let rafId = 0;
     let lastTime = performance.now();
     let hudSyncAccum = 0;
+    let fpsAccum = 0;
+    let fpsFrames = 0;
 
     const frame = (now: number) => {
       const dt = (now - lastTime) / 1000;
       lastTime = now;
 
-      const k = keyRef.current;
-      const j = joyRef.current;
-      const keyX = (k.right ? 1 : 0) - (k.left ? 1 : 0);
-      const keyY = (k.down ? 1 : 0) - (k.up ? 1 : 0);
+      const inputState = inputManager.getInputState();
+      engine.step(dt, inputState);
 
-      const mergedInput: InputState = {
-        joyX: Math.abs(j.x) > 0.05 ? j.x : keyX,
-        joyY: Math.abs(j.y) > 0.05 ? j.y : keyY,
-        boost: j.boost || k.boost,
-      };
+      const st = engine.getGameState();
+      inputManager.setPointerEnabled(st === 'PLAYING' || st === 'COUNTDOWN');
 
-      engine.update(dt, mergedInput);
+      if (st === 'PLAYING' || st === 'TITLE_MENU') {
+        vfx.update(Math.min(dt, 0.05), engine.getVehicles(), engine.getTheme());
+      }
 
       const canvas = canvasRef.current;
       if (canvas) {
-        const ctx = canvas.getContext('2d');
+        const ctx = ctxRef.current ?? canvas.getContext('2d', { alpha: false });
         if (ctx) {
-          engine.render(ctx);
+          ctxRef.current = ctx;
+          const snapshot = engine.getRenderSnapshot(inputManager.getFloatingJoystickVisual());
+          renderer.render(ctx, snapshot, vfx);
         }
       }
 
-      const engineState = engine.getGameState();
+      // Throttle React HUD sync to max 10Hz AND only push state when discrete values changed
       hudSyncAccum += dt;
-      if (hudSyncAccum >= 0.05) {
+      if (hudSyncAccum >= 0.1) {
         hudSyncAccum = 0;
-        setHud(engine.getHudSnapshot());
-        setGameState((prev) => (prev !== engineState ? engineState : prev));
+        const nextHud = engine.getHudSnapshot();
+        if (hasHudChanged(lastHudRef.current, nextHud)) {
+          lastHudRef.current = nextHud;
+          setHud(nextHud);
+        }
+        setGameState((prev) => (prev !== st ? st : prev));
+      }
+
+      // Rolling FPS + entity debug stats updated ~4Hz only when debug readout is enabled
+      if (saveRef.current.showDebug) {
+        fpsAccum += dt;
+        fpsFrames++;
+        if (fpsAccum >= 0.25) {
+          const fps = Math.round(fpsFrames / Math.max(0.001, fpsAccum));
+          fpsAccum = 0;
+          fpsFrames = 0;
+          setDebugStats({
+            fps,
+            cars: engine.getVehicles().length,
+            links: engine.getChainLinks().length,
+            particles: vfx.particles.length,
+            trails: vfx.activeSkidCount,
+          });
+        }
+      } else {
+        fpsAccum = 0;
+        fpsFrames = 0;
       }
 
       rafId = requestAnimationFrame(frame);
@@ -156,36 +362,32 @@ export default function App() {
 
     return () => {
       cancelAnimationFrame(rafId);
+      inputManager.detach();
+      vfx.detachEventListeners();
+      engine.dispose();
       retroAudio.dispose();
     };
-  }, []);
-
-  const startRace = useCallback(
-    (car = selectedCar, difficulty = selectedDifficulty) => {
-      retroAudio.unlock();
-      setRunSummary(null);
-      engineRef.current?.setupSession(car, difficulty, false);
-      setGameState('COUNTDOWN');
-      setHud(engineRef.current ? engineRef.current.getHudSnapshot() : INITIAL_HUD);
-    },
-    [selectedCar, selectedDifficulty]
-  );
+  }, [startRace, toggleMute, togglePause]);
 
   const endRunAndSave = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.setGameState('GAME_OVER');
+    inputRef.current?.setPointerEnabled(false);
     const summary = engine.getRunSummary();
 
-    setRecords((prev) => {
-      const isNewBestLap = summary.lapReached > prev.bestLap;
-      const isNewBestScore = summary.score > prev.bestScore;
-      const updated: EndlessRecords = {
-        bestLap: isNewBestLap ? summary.lapReached : prev.bestLap,
-        bestScore: isNewBestScore ? summary.score : prev.bestScore,
-        mostBreaks: Math.max(prev.mostBreaks, summary.chainsBroken),
+    setSaveData((prev) => {
+      const isNewBestLap = summary.lapReached > prev.records.bestLap;
+      const isNewBestScore = summary.score > prev.records.bestScore;
+      const updated = {
+        ...prev,
+        records: {
+          bestLap: isNewBestLap ? summary.lapReached : prev.records.bestLap,
+          bestScore: isNewBestScore ? summary.score : prev.records.bestScore,
+          mostBreaks: Math.max(prev.records.mostBreaks, summary.chainsBroken),
+        },
       };
-      saveRecords(updated);
+      saveStore.saveProgress(updated);
       setRunSummary({ ...summary, isNewBestLap, isNewBestScore });
       return updated;
     });
@@ -194,129 +396,161 @@ export default function App() {
 
   const backToMenu = useCallback(() => {
     setRunSummary(null);
-    engineRef.current?.setupSession(selectedCar, selectedDifficulty, true);
+    vfxRef.current?.reset();
+    inputRef.current?.setPointerEnabled(false);
+    const cfg = buildMatchConfig(
+      saveData.selectedChassisId,
+      saveData.selectedSkinId,
+      saveData.selectedThemeId,
+      saveData.selectedMapId,
+      saveData.selectedDifficulty,
+      saveData.selectedScoringPolicy
+    );
+    engineRef.current?.startMatch(cfg, true);
     setGameState('TITLE_MENU');
-  }, [selectedCar, selectedDifficulty]);
+  }, [
+    saveData.selectedChassisId,
+    saveData.selectedDifficulty,
+    saveData.selectedMapId,
+    saveData.selectedScoringPolicy,
+    saveData.selectedSkinId,
+    saveData.selectedThemeId,
+  ]);
 
-  const togglePause = useCallback(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const state = engine.getGameState();
-    if (state === 'PLAYING') {
-      engine.setGameState('PAUSED');
-      setGameState('PAUSED');
-    } else if (state === 'PAUSED') {
-      engine.setGameState('PLAYING');
-      setGameState('PLAYING');
-    }
-  }, []);
-
-  const toggleMute = useCallback(() => {
-    retroAudio.unlock();
-    setMuted(retroAudio.toggleMute());
-  }, []);
-
-  const handleSelectCar = useCallback(
-    (id: CarId) => {
-      setSelectedCar(id);
+  const handleSelectChassis = useCallback((chassisId: string) => {
+    setSaveData((prev) => {
+      const updated = { ...prev, selectedChassisId: chassisId };
+      saveStore.saveProgress(updated);
       if (engineRef.current?.getGameState() === 'TITLE_MENU') {
-        engineRef.current.setupSession(id, selectedDifficulty, true);
+        engineRef.current.startMatch(
+          buildMatchConfig(
+            chassisId,
+            prev.selectedSkinId,
+            prev.selectedThemeId,
+            prev.selectedMapId,
+            prev.selectedDifficulty,
+            prev.selectedScoringPolicy
+          ),
+          true
+        );
       }
-    },
-    [selectedDifficulty]
-  );
+      return updated;
+    });
+  }, []);
 
-  const handleSelectDifficulty = useCallback(
-    (diff: Difficulty) => {
-      setSelectedDifficulty(diff);
+  const handleSelectSkin = useCallback((skinId: string) => {
+    setSaveData((prev) => {
+      const updated = { ...prev, selectedSkinId: skinId };
+      saveStore.saveProgress(updated);
       if (engineRef.current?.getGameState() === 'TITLE_MENU') {
-        engineRef.current.setupSession(selectedCar, diff, true);
+        engineRef.current.startMatch(
+          buildMatchConfig(
+            prev.selectedChassisId,
+            skinId,
+            prev.selectedThemeId,
+            prev.selectedMapId,
+            prev.selectedDifficulty,
+            prev.selectedScoringPolicy
+          ),
+          true
+        );
       }
-    },
-    [selectedCar]
-  );
-
-  useEffect(() => {
-    const updateKey = (code: string, down: boolean) => {
-      const k = keyRef.current;
-      if (code === 'ArrowUp' || code === 'KeyW') k.up = down;
-      if (code === 'ArrowDown' || code === 'KeyS') k.down = down;
-      if (code === 'ArrowLeft' || code === 'KeyA') k.left = down;
-      if (code === 'ArrowRight' || code === 'KeyD') k.right = down;
-      if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'Space' || code === 'KeyX') {
-        k.boost = down;
-      }
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-        e.preventDefault();
-      }
-      if (!e.repeat) {
-        if (e.code === 'KeyP' || e.code === 'Escape') {
-          togglePause();
-        } else if (e.code === 'KeyM') {
-          toggleMute();
-        } else if (e.code === 'KeyR') {
-          const st = engineRef.current?.getGameState();
-          if (st === 'PLAYING' || st === 'PAUSED' || st === 'GAME_OVER') {
-            startRace(selectionRef.current.car, selectionRef.current.difficulty);
-          }
-        }
-      }
-      updateKey(e.code, true);
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      updateKey(e.code, false);
-    };
-
-    const onBlur = () => {
-      keyRef.current = { up: false, down: false, left: false, right: false, boost: false };
-      joyRef.current = { x: 0, y: 0, boost: false };
-    };
-
-    window.addEventListener('keydown', onKeyDown, { passive: false });
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlur);
-    };
-  }, [startRace, toggleMute, togglePause]);
-
-  const handleJoystickChange = useCallback((x: number, y: number) => {
-    retroAudio.unlock();
-    joyRef.current.x = x;
-    joyRef.current.y = y;
+      return updated;
+    });
   }, []);
 
-  const handleBoostChange = useCallback((active: boolean) => {
-    retroAudio.unlock();
-    joyRef.current.boost = active;
+  const handleSelectTheme = useCallback((themeId: string) => {
+    setSaveData((prev) => {
+      const updated = { ...prev, selectedThemeId: themeId };
+      saveStore.saveProgress(updated);
+      if (engineRef.current?.getGameState() === 'TITLE_MENU') {
+        engineRef.current.startMatch(
+          buildMatchConfig(
+            prev.selectedChassisId,
+            prev.selectedSkinId,
+            themeId,
+            prev.selectedMapId,
+            prev.selectedDifficulty,
+            prev.selectedScoringPolicy
+          ),
+          true
+        );
+      }
+      return updated;
+    });
   }, []);
+
+  const handleSelectScoringPolicy = useCallback((scoringPolicy: ScoringPolicyId) => {
+    setSaveData((prev) => {
+      const updated = { ...prev, selectedScoringPolicy: scoringPolicy };
+      saveStore.saveProgress(updated);
+      if (engineRef.current?.getGameState() === 'TITLE_MENU') {
+        engineRef.current.startMatch(
+          buildMatchConfig(
+            prev.selectedChassisId,
+            prev.selectedSkinId,
+            prev.selectedThemeId,
+            prev.selectedMapId,
+            prev.selectedDifficulty,
+            scoringPolicy
+          ),
+          true
+        );
+      }
+      return updated;
+    });
+  }, []);
+
+  const handleSelectDifficulty = useCallback((difficulty: Difficulty) => {
+    setSaveData((prev) => {
+      const updated = { ...prev, selectedDifficulty: difficulty };
+      saveStore.saveProgress(updated);
+      if (engineRef.current?.getGameState() === 'TITLE_MENU') {
+        engineRef.current.startMatch(
+          buildMatchConfig(
+            prev.selectedChassisId,
+            prev.selectedSkinId,
+            prev.selectedThemeId,
+            prev.selectedMapId,
+            difficulty,
+            prev.selectedScoringPolicy
+          ),
+          true
+        );
+      }
+      return updated;
+    });
+  }, []);
+
+  const activeTheme = THEME_REGISTRY[saveData.selectedThemeId] ?? THEME_REGISTRY.classic_asphalt;
 
   return (
     <div
       ref={containerRef}
-      className="relative h-dvh w-screen bg-[#193725] overflow-hidden"
+      className="relative h-dvh w-screen overflow-hidden"
+      style={{ backgroundColor: activeTheme.colors.backdrop }}
     >
       <canvas
         ref={canvasRef}
-        className="pixel-canvas block h-full w-full"
+        className="pixel-canvas block h-full w-full touch-none"
       />
 
       {gameState === 'TITLE_MENU' && (
         <TitleOverlay
-          selectedCar={selectedCar}
-          selectedDifficulty={selectedDifficulty}
-          records={records}
-          muted={muted}
-          onSelectCar={handleSelectCar}
+          selectedChassisId={saveData.selectedChassisId}
+          selectedSkinId={saveData.selectedSkinId}
+          selectedThemeId={saveData.selectedThemeId}
+          selectedScoringPolicy={saveData.selectedScoringPolicy}
+          selectedDifficulty={saveData.selectedDifficulty}
+          records={saveData.records}
+          muted={saveData.muted}
+          onSelectChassis={handleSelectChassis}
+          onSelectSkin={handleSelectSkin}
+          onSelectTheme={handleSelectTheme}
+          onSelectScoringPolicy={handleSelectScoringPolicy}
           onSelectDifficulty={handleSelectDifficulty}
           onToggleMute={toggleMute}
-          onStartRace={() => startRace(selectedCar, selectedDifficulty)}
+          onStartRace={() => startRace()}
         />
       )}
 
@@ -324,11 +558,13 @@ export default function App() {
         <HudOverlay
           hud={hud}
           gameState={gameState}
-          muted={muted}
+          muted={saveData.muted}
+          showDebug={saveData.showDebug}
+          debugStats={debugStats}
+          onToggleDebug={toggleDebug}
           onToggleMute={toggleMute}
           onPause={togglePause}
-          onQuickRestart={() => startRace(selectedCar, selectedDifficulty)}
-          onJoystickChange={handleJoystickChange}
+          onQuickRestart={() => startRace()}
           onBoostChange={handleBoostChange}
         />
       )}
@@ -336,7 +572,7 @@ export default function App() {
       {gameState === 'PAUSED' && (
         <PauseModal
           onResume={togglePause}
-          onRestart={() => startRace(selectedCar, selectedDifficulty)}
+          onRestart={() => startRace()}
           onEndRun={endRunAndSave}
           onBackToMenu={backToMenu}
         />
@@ -345,7 +581,7 @@ export default function App() {
       {gameState === 'GAME_OVER' && runSummary && (
         <ResultsModal
           summary={runSummary}
-          onPlayAgain={() => startRace(selectedCar, selectedDifficulty)}
+          onPlayAgain={() => startRace()}
           onBackToMenu={backToMenu}
         />
       )}

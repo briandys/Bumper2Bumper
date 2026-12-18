@@ -7,10 +7,3 @@ export function formatTimeMs(ms: number | null | undefined): string {
   const min = Math.floor(totalSec / 60);
   return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
-
-export function formatOrdinal(pos: number): string {
-  if (pos === 1) return '1st';
-  if (pos === 2) return '2nd';
-  if (pos === 3) return '3rd';
-  return `${pos}th`;
-}

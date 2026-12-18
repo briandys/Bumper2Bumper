@@ -1,3 +1,5 @@
+import { gameEvents } from '../core/eventBus';
+
 class RetroAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
@@ -9,6 +11,38 @@ class RetroAudioEngine {
   private screechFilter: BiquadFilterNode | null = null;
   private screechGain: GainNode | null = null;
   private initialized = false;
+  private unsubscribes: Array<() => void> = [];
+  private lastApproachAudioAt = 0;
+  private lastContinuousSyncAt = 0;
+
+  public attachEventListeners(): void {
+    this.detachEventListeners();
+    this.unsubscribes = [
+      gameEvents.on('VEHICLE_BUMP', () => this.playBump()),
+      gameEvents.on('CHAIN_BROKEN', () => this.playChainBreak()),
+      gameEvents.on('CHAIN_SNAPPED', () => this.playChainBreak()),
+      gameEvents.on('CHAIN_LOCKED', () => this.playChainLink(true)),
+      gameEvents.on('STRAY_RECRUITED', () => this.playChainLink(true)),
+      gameEvents.on('CAPTIVE_CAPTURED', () => this.playTone(210, 0.16, 'sawtooth', 0.06, 150)),
+      gameEvents.on('CAPTIVE_RESCUED', () => this.playRescueChime()),
+      gameEvents.on('BOOST_TRIGGERED', () => this.playBoost()),
+      gameEvents.on('POWERUP_COLLECTED', () => this.playChainLink(false)),
+      gameEvents.on('GOAL_OR_LAP', (e) => {
+        if (e.awarded) {
+          this.playLapChime(e.stageChanged);
+        } else {
+          this.playIncompleteBuzz();
+        }
+      }),
+      gameEvents.on('LAP_APPROACH_TICK', (e) => this.playApproachTick(e.step)),
+      gameEvents.on('COUNTDOWN_TICK', (e) => this.playCountdownBeep(e.value === 0)),
+    ];
+  }
+
+  public detachEventListeners(): void {
+    for (const fn of this.unsubscribes) fn();
+    this.unsubscribes = [];
+  }
 
   public isMuted(): boolean {
     return this.muted;
@@ -16,9 +50,7 @@ class RetroAudioEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
-    if (muted) {
-      this.silenceContinuous();
-    }
+    if (muted) this.silenceContinuous();
   }
 
   public toggleMute(): boolean {
@@ -29,7 +61,8 @@ class RetroAudioEngine {
   public unlock(): void {
     if (typeof window === 'undefined') return;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
     }
@@ -45,7 +78,6 @@ class RetroAudioEngine {
   private setupContinuousNodes(): void {
     if (!this.ctx) return;
 
-    // Engine retro synth
     const osc = this.ctx.createOscillator();
     osc.type = 'sawtooth';
     osc.frequency.value = 55;
@@ -66,7 +98,6 @@ class RetroAudioEngine {
     this.engineFilter = filter;
     this.engineGain = gain;
 
-    // Tire screech / gravel noise
     const bufferSize = this.ctx.sampleRate * 2;
     const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
     const data = noiseBuffer.getChannelData(0);
@@ -96,31 +127,37 @@ class RetroAudioEngine {
     this.screechGain = sGain;
   }
 
-  public updateContinuous(speedRatio: number, isDrifting: boolean, isLooseSurface: boolean, active: boolean): void {
+  public updateContinuous(speedRatio: number, isDrifting: boolean, active: boolean): void {
     if (!this.ctx || !this.engineOsc || !this.engineGain || !this.engineFilter || !this.screechGain || !this.screechFilter) {
       return;
     }
     const now = this.ctx.currentTime;
     if (this.muted || !active) {
-      this.engineGain.gain.setTargetAtTime(0, now, 0.05);
-      this.screechGain.gain.setTargetAtTime(0, now, 0.04);
+      if (this.lastContinuousSyncAt !== -1) {
+        this.lastContinuousSyncAt = -1;
+        this.engineGain.gain.setTargetAtTime(0, now, 0.05);
+        this.screechGain.gain.setTargetAtTime(0, now, 0.04);
+      }
       return;
     }
+    // Throttle continuous AudioParam scheduling to ~20Hz to prevent Web Audio event queue churn
+    if (now - this.lastContinuousSyncAt < 0.05) {
+      return;
+    }
+    this.lastContinuousSyncAt = now;
 
-    // Simulated 4-speed gearbox pitch curve
     const clamped = Math.max(0, Math.min(1.3, speedRatio));
     const gear = Math.min(3, Math.floor(clamped * 3.1));
-    const gearProgress = (clamped * 3.1) - gear;
+    const gearProgress = clamped * 3.1 - gear;
     const baseFreq = 52 + gear * 18 + gearProgress * 64 + clamped * 28;
     this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.04);
     this.engineFilter.frequency.setTargetAtTime(240 + clamped * 460, now, 0.05);
     this.engineGain.gain.setTargetAtTime(0.032 + Math.min(0.03, clamped * 0.025), now, 0.05);
 
-    // Tire screech or gravel slide
     if (isDrifting && clamped > 0.22) {
-      this.screechFilter.frequency.setTargetAtTime(isLooseSurface ? 680 : 1480, now, 0.04);
-      this.screechFilter.Q.setTargetAtTime(isLooseSurface ? 0.9 : 3.2, now, 0.04);
-      this.screechGain.gain.setTargetAtTime(isLooseSurface ? 0.045 : 0.035, now, 0.03);
+      this.screechFilter.frequency.setTargetAtTime(1480, now, 0.04);
+      this.screechFilter.Q.setTargetAtTime(3.2, now, 0.04);
+      this.screechGain.gain.setTargetAtTime(0.035, now, 0.03);
     } else {
       this.screechGain.gain.setTargetAtTime(0, now, 0.04);
     }
@@ -133,7 +170,7 @@ class RetroAudioEngine {
     this.screechGain.gain.setTargetAtTime(0, now, 0.03);
   }
 
-  public playTone(freq: number, duration = 0.12, type: OscillatorType = 'square', volume = 0.06, slideToFreq?: number): void {
+  private playTone(freq: number, duration = 0.12, type: OscillatorType = 'square', volume = 0.06, slideToFreq?: number): void {
     if (this.muted || !this.ctx) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
@@ -151,35 +188,27 @@ class RetroAudioEngine {
     osc.stop(now + duration + 0.01);
   }
 
-  public playCountdownBeep(isGo: boolean): void {
-    if (isGo) {
-      this.playTone(880, 0.28, 'square', 0.07);
-    } else {
-      this.playTone(440, 0.13, 'square', 0.055);
-    }
+  private playCountdownBeep(isGo: boolean): void {
+    if (isGo) this.playTone(880, 0.28, 'square', 0.07);
+    else this.playTone(440, 0.13, 'square', 0.055);
   }
 
-  public playDriftBank(multiplier: number): void {
-    const base = 520 + Math.min(4, multiplier) * 110;
-    this.playTone(base, 0.09, 'triangle', 0.06, base * 1.35);
-  }
-
-  public playBoost(): void {
+  private playBoost(): void {
     this.playTone(220, 0.24, 'sawtooth', 0.05, 620);
   }
 
-  public playBump(): void {
+  private playBump(): void {
     this.playTone(125, 0.11, 'triangle', 0.08, 48);
   }
 
-  public playChainBreak(): void {
+  private playChainBreak(): void {
     this.playTone(320, 0.14, 'sawtooth', 0.085, 95);
     setTimeout(() => {
       this.playTone(740, 0.1, 'square', 0.055, 210);
     }, 45);
   }
 
-  public playChainLink(isFullChain: boolean): void {
+  private playChainLink(isFullChain: boolean): void {
     if (isFullChain) {
       this.playTone(523, 0.09, 'square', 0.055);
       setTimeout(() => this.playTone(659, 0.09, 'square', 0.055), 65);
@@ -189,17 +218,44 @@ class RetroAudioEngine {
     }
   }
 
-  public playLapChime(isFinish: boolean): void {
+  private playLapChime(isStageChange: boolean): void {
     if (this.muted || !this.ctx) return;
-    const notes = isFinish ? [523, 659, 784, 1046] : [587, 784, 988];
+    const notes = isStageChange ? [523, 659, 784, 1046] : [587, 784, 988];
     notes.forEach((n, idx) => {
       setTimeout(() => {
-        this.playTone(n, isFinish && idx === notes.length - 1 ? 0.32 : 0.11, 'square', 0.055);
+        this.playTone(n, isStageChange && idx === notes.length - 1 ? 0.32 : 0.11, 'square', 0.055);
       }, idx * 85);
     });
   }
 
+  private playIncompleteBuzz(): void {
+    if (this.muted || !this.ctx) return;
+    this.playTone(170, 0.14, 'sawtooth', 0.065, 130);
+    setTimeout(() => {
+      this.playTone(135, 0.18, 'sawtooth', 0.06, 95);
+    }, 110);
+  }
+
+  private playApproachTick(step: number): void {
+    if (this.muted || !this.ctx) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastApproachAudioAt < 180) return;
+    this.lastApproachAudioAt = nowMs;
+
+    // Distinct soft rhythmic proximity tick rising subtly (step 3 -> 2 -> 1)
+    const freq = step === 1 ? 820 : step === 2 ? 660 : 540;
+    this.playTone(freq, 0.055, 'sine', 0.042, freq * 1.12);
+  }
+
+  private playRescueChime(): void {
+    if (this.muted || !this.ctx) return;
+    this.playTone(587, 0.08, 'triangle', 0.06);
+    setTimeout(() => this.playTone(880, 0.1, 'triangle', 0.06), 60);
+    setTimeout(() => this.playTone(1174, 0.16, 'square', 0.055), 120);
+  }
+
   public dispose(): void {
+    this.detachEventListeners();
     this.silenceContinuous();
     try {
       this.engineOsc?.stop();

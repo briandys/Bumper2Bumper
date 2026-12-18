@@ -1,7 +1,7 @@
 import React from 'react';
 import { RotateCcw, Home } from 'lucide-react';
-import { formatTimeMs } from '../game/format';
-import { RunSummary } from '../game/types';
+import { RunSummary } from '../core/types';
+import { formatTimeMs } from './format';
 
 interface ResultsModalProps {
   summary: RunSummary;
@@ -20,7 +20,7 @@ export const ResultsModal: React.FC<ResultsModalProps> = ({
         <div className="flex items-baseline justify-between gap-4 border-b border-slate-700/70 pb-4">
           <div>
             <h2 className="font-pixel text-xl text-amber-400">Run Summary</h2>
-            <p className="mt-1 text-xs text-slate-400">Endless Highway Chain Sprint</p>
+            <p className="mt-1 text-xs text-slate-400">Bumper2Bumper · Endless Chain Sprint</p>
           </div>
           <div className="text-right shrink-0">
             <div className="text-xs text-slate-400">Time</div>
